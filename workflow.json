@@ -1,0 +1,637 @@
+{
+  "name": "n8n-outbound-podcast-event-speaker-lead-scraper-enricher",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "hours",
+              "hoursInterval": 24
+            }
+          ]
+        }
+      },
+      "id": "node-schedule-trigger",
+      "name": "Daily Speaker & RSS Trigger",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        220,
+        260
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "speaker-lead-scraper-trigger",
+        "responseMode": "lastNode",
+        "options": {}
+      },
+      "id": "node-webhook-trigger",
+      "name": "Manual / Webhook Run Trigger",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        220,
+        460
+      ],
+      "webhookId": "speaker-lead-scraper-webhook-id"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Normalize runtime configuration, safety gates, and source feeds/agendas\nconst env = $env || {};\nconst body = $input.first()?.json?.body || $input.first()?.json || {};\n\nconst dryRun = String(body.dry_run ?? env.DRY_RUN ?? 'true').toLowerCase() === 'true';\nconst sandboxMode = String(body.sandbox_mode ?? env.SANDBOX_MODE ?? 'true').toLowerCase() === 'true';\nconst maxSpeakersPerRun = Number(body.max_speakers_per_run ?? env.MAX_SPEAKERS_PER_RUN ?? 25);\nconst apolloRateLimitMs = Number(body.apollo_rate_limit_ms ?? env.APOLLO_RATE_LIMIT_MS ?? 400);\nconst slackAlertChannel = String(body.slack_channel ?? env.SLACK_ALERT_CHANNEL ?? 'ops-outbound-alerts');\nconst outputDraftEndpoint = String(body.draft_queue_webhook_url ?? env.DRAFT_QUEUE_WEBHOOK_URL ?? 'https://your-n8n-instance.example/webhook/outbound-draft-queue');\nconst stateStorePath = String(body.state_store_path ?? env.STATE_STORE_PATH ?? '/tmp/speaker_lead_seen_keys.json');\n\nlet podcastFeeds = [];\ntry {\n  podcastFeeds = Array.isArray(body.podcast_feeds)\n    ? body.podcast_feeds\n    : JSON.parse(env.PODCAST_RSS_FEEDS_JSON || '[\"https://feeds.example.invalid/revops-radio.xml\"]');\n} catch (err) {\n  podcastFeeds = ['https://feeds.example.invalid/revops-radio.xml'];\n}\n\nlet conferenceAgendas = [];\ntry {\n  conferenceAgendas = Array.isArray(body.conference_agendas)\n    ? body.conference_agendas\n    : JSON.parse(env.CONFERENCE_AGENDAS_JSON || '[{\"url\":\"https://conference.example.invalid/agenda\",\"event_name\":\"Revenue Summit 2026\"}]');\n} catch (err) {\n  conferenceAgendas = [{ url: 'https://conference.example.invalid/agenda', event_name: 'Revenue Summit 2026' }];\n}\n\nreturn [\n  {\n    json: {\n      run_id: `run_${Date.now()}`,\n      started_at: new Date().toISOString(),\n      dry_run: dryRun,\n      sandbox_mode: sandboxMode,\n      max_speakers_per_run: Number.isFinite(maxSpeakersPerRun) && maxSpeakersPerRun > 0 ? maxSpeakersPerRun : 25,\n      apollo_rate_limit_ms: Number.isFinite(apolloRateLimitMs) && apolloRateLimitMs >= 100 ? apolloRateLimitMs : 400,\n      slack_alert_channel: slackAlertChannel,\n      output_draft_webhook_url: outputDraftEndpoint,\n      state_store_path: stateStorePath,\n      podcast_feeds: podcastFeeds,\n      conference_agendas: conferenceAgendas\n    }\n  }\n];"
+      },
+      "id": "node-config-normalizer",
+      "name": "Normalize Config & Safety Gates",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        480,
+        360
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Fan out podcast RSS feeds and conference agenda targets into fetchable items\nconst cfg = $input.first().json;\nconst items = [];\n\nfor (const feedUrl of cfg.podcast_feeds) {\n  items.push({\n    json: {\n      run_id: cfg.run_id,\n      dry_run: cfg.dry_run,\n      sandbox_mode: cfg.sandbox_mode,\n      max_speakers_per_run: cfg.max_speakers_per_run,\n      apollo_rate_limit_ms: cfg.apollo_rate_limit_ms,\n      output_draft_webhook_url: cfg.output_draft_webhook_url,\n      slack_alert_channel: cfg.slack_alert_channel,\n      source_type: 'podcast_rss',\n      source_name: feedUrl,\n      source_url: feedUrl\n    }\n  });\n}\n\nfor (const agenda of cfg.conference_agendas) {\n  const url = typeof agenda === 'string' ? agenda : agenda.url;\n  const eventName = typeof agenda === 'string' ? 'Industry Conference Agenda' : (agenda.event_name || 'Industry Conference Agenda');\n  items.push({\n    json: {\n      run_id: cfg.run_id,\n      dry_run: cfg.dry_run,\n      sandbox_mode: cfg.sandbox_mode,\n      max_speakers_per_run: cfg.max_speakers_per_run,\n      apollo_rate_limit_ms: cfg.apollo_rate_limit_ms,\n      output_draft_webhook_url: cfg.output_draft_webhook_url,\n      slack_alert_channel: cfg.slack_alert_channel,\n      source_type: 'conference_agenda',\n      source_name: eventName,\n      source_url: url\n    }\n  });\n}\n\nreturn items;"
+      },
+      "id": "node-fanout-sources",
+      "name": "Fan Out RSS & Agenda Sources",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        720,
+        360
+      ]
+    },
+    {
+      "parameters": {
+        "url": "={{ $json.source_url }}",
+        "options": {
+          "response": {
+            "response": {
+              "responseFormat": "text"
+            }
+          },
+          "timeout": 15000
+        }
+      },
+      "id": "node-http-fetch-source",
+      "name": "Fetch RSS or Agenda Page",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "onError": "continueErrorOutput",
+      "position": [
+        960,
+        360
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Parse podcast RSS XML items or conference agenda HTML/JSON into candidate speaker sessions\nconst inputItem = $input.first().json;\nconst rawBody = String(inputItem.data ?? inputItem.body ?? '');\nconst sourceType = inputItem.source_type || 'unknown';\nconst sourceName = inputItem.source_name || 'Unknown Source';\nconst sourceUrl = inputItem.source_url || '';\n\nconst candidates = [];\n\nif (!rawBody.trim()) {\n  return [\n    {\n      json: {\n        ...inputItem,\n        parse_status: 'empty_body',\n        candidates_found: 0,\n        skip_record: true\n      }\n    }\n  ];\n}\n\nif (sourceType === 'podcast_rss') {\n  const itemMatches = [...rawBody.matchAll(/<item[\\s\\S]*?<\\/item>/gi)];\n  for (const m of itemMatches.slice(0, 20)) {\n    const block = m[0];\n    const titleMatch = block.match(/<title>(?:<!\\[CDATA\\[)?([\\s\\S]*?)(?:\\]\\]>)?<\\/title>/i);\n    const descMatch = block.match(/<(?:itunes:summary|description)>(?:<!\\[CDATA\\[)?([\\s\\S]*?)(?:\\]\\]>)?<\\/(?:itunes:summary|description)>/i);\n    const sessionTitle = (titleMatch?.[1] || 'Podcast Episode').replace(/<[^>]+>/g, ' ').replace(/\\s+/g, ' ').trim();\n    const cleanDesc = (descMatch?.[1] || '').replace(/<[^>]+>/g, ' ').replace(/\\s+/g, ' ').trim();\n\n    // Extract guest patterns like \"with Jane Doe\" or \"featuring John Smith\"\n    const guestMatches = [...cleanDesc.matchAll(/(?:with|featuring|guest[:\\s]+)([A-Z][a-z]+\\s+[A-Z][a-z]+)(?:\\s*,\\s*([^.;\\n]+))?/g)];\n    for (const gm of guestMatches) {\n      const fullName = gm[1].trim();\n      const roleOrCompany = (gm[2] || '').trim();\n      const parts = fullName.split(/\\s+/);\n      candidates.push({\n        run_id: inputItem.run_id,\n        dry_run: inputItem.dry_run,\n        sandbox_mode: inputItem.sandbox_mode,\n        max_speakers_per_run: inputItem.max_speakers_per_run,\n        apollo_rate_limit_ms: inputItem.apollo_rate_limit_ms,\n        output_draft_webhook_url: inputItem.output_draft_webhook_url,\n        slack_alert_channel: inputItem.slack_alert_channel,\n        source_type: sourceType,\n        source_name: sourceName,\n        source_url: sourceUrl,\n        session_title: sessionTitle,\n        full_name: fullName,\n        first_name: parts[0] || '',\n        last_name: parts.slice(1).join(' ') || '',\n        raw_context: roleOrCompany,\n        company_name: '',\n        company_domain: ''\n      });\n    }\n  }\n} else {\n  // Parse conference agenda blocks for speaker name + session topic\n  const textCleaned = rawBody.replace(/<script[\\s\\S]*?<\\/script>/gi, ' ').replace(/<style[\\s\\S]*?<\\/style>/gi, ' ');\n  const speakerBlocks = [...textCleaned.matchAll(/data-speaker-name=\"([^\"]+)\"[^>]*data-session-title=\"([^\"]*)\"[^>]*data-company=\"([^\"]*)\"/gi)];\n  for (const sb of speakerBlocks) {\n    const fullName = sb[1].trim();\n    const sessionTitle = (sb[2] || 'Conference Session').trim();\n    const companyName = (sb[3] || '').trim();\n    const parts = fullName.split(/\\s+/);\n    candidates.push({\n      run_id: inputItem.run_id,\n      dry_run: inputItem.dry_run,\n      sandbox_mode: inputItem.sandbox_mode,\n      max_speakers_per_run: inputItem.max_speakers_per_run,\n      apollo_rate_limit_ms: inputItem.apollo_rate_limit_ms,\n      output_draft_webhook_url: inputItem.output_draft_webhook_url,\n      slack_alert_channel: inputItem.slack_alert_channel,\n      source_type: sourceType,\n      source_name: sourceName,\n      source_url: sourceUrl,\n      session_title: sessionTitle,\n      full_name: fullName,\n      first_name: parts[0] || '',\n      last_name: parts.slice(1).join(' ') || '',\n      raw_context: companyName,\n      company_name: companyName,\n      company_domain: ''\n    });\n  }\n}\n\nreturn candidates.map((c) => ({ json: c }));"
+      },
+      "id": "node-parse-speakers",
+      "name": "Extract Speakers & Sessions",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1200,
+        280
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Normalize names, build deterministic dedup keys, and enforce batch cap\nconst items = $input.all().map((i) => i.json);\nconst seenKeys = new Set();\nconst normalized = [];\nconst cap = items[0]?.max_speakers_per_run || 25;\n\nfor (const row of items) {\n  if (row.skip_record) continue;\n  const cleanName = String(row.full_name || '').replace(/[^a-zA-Z\\s'-]/g, ' ').replace(/\\s+/g, ' ').trim();\n  const cleanSession = String(row.session_title || '').replace(/\\s+/g, ' ').trim();\n  if (!cleanName || cleanName.split(' ').length < 2) continue;\n\n  const dedupKey = `${cleanName.toLowerCase()}::${cleanSession.toLowerCase().slice(0, 60)}`;\n  if (seenKeys.has(dedupKey)) continue;\n  seenKeys.add(dedupKey);\n\n  const nameParts = cleanName.split(' ');\n  normalized.push({\n    json: {\n      ...row,\n      full_name: cleanName,\n      first_name: nameParts[0],\n      last_name: nameParts.slice(1).join(' '),\n      session_title: cleanSession || 'Featured Session',\n      dedup_key: dedupKey\n    }\n  });\n\n  if (normalized.length >= cap) break;\n}\n\nreturn normalized;"
+      },
+      "id": "node-normalize-dedup",
+      "name": "Normalize & Deduplicate Speakers",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1440,
+        280
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": false,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-sandbox-mode",
+              "leftValue": "={{ $json.sandbox_mode }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "node-if-sandbox",
+      "name": "Sandbox Mode Check",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1680,
+        280
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Synthetic enrichment fixture for sandbox/test runs (zero external credit spend)\nconst row = $input.first().json;\nconst slug = row.full_name.toLowerCase().replace(/[^a-z]+/g, '.').replace(/^\\.|\\.$/g, '');\nconst domain = row.company_domain || 'zzz_test_company.example.invalid';\n\nreturn [\n  {\n    json: {\n      ...row,\n      company_name: row.company_name || 'zzz_TEST_Acme_Systems',\n      company_domain: domain,\n      verified_email: `${slug}@${domain}`,\n      email_status: 'sandbox_verified',\n      apollo_person_id: 'zzz_TEST_PERSON_001',\n      enrichment_source: 'sandbox_fixture'\n    }\n  }\n];"
+      },
+      "id": "node-sandbox-enrich",
+      "name": "Sandbox Enrichment Fixture",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1920,
+        180
+      ]
+    },
+    {
+      "parameters": {
+        "amount": "={{ ($json.apollo_rate_limit_ms || 400) / 1000 }}",
+        "unit": "seconds"
+      },
+      "id": "node-rate-limit-wait",
+      "name": "Apollo Rate-Limit Throttle",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        1920,
+        380
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.apollo.io/api/v1/people/match",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"first_name\": \"{{ $json.first_name }}\",\n  \"last_name\": \"{{ $json.last_name }}\",\n  \"organization_name\": \"{{ $json.company_name }}\",\n  \"domain\": \"{{ $json.company_domain }}\",\n  \"reveal_personal_emails\": false\n}",
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "id": "node-apollo-enrich",
+      "name": "Apollo People Match & Domain",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "YOUR_APOLLO_CREDENTIAL_ID",
+          "name": "YOUR_APOLLO_CREDENTIAL"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000,
+      "onError": "continueErrorOutput",
+      "position": [
+        2140,
+        380
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Map Apollo enrichment response into normalized lead + domain fields\nconst apolloResp = $input.first().json || {};\nconst prev = $('Apollo Rate-Limit Throttle').first().json;\nconst person = apolloResp.person || {};\nconst org = person.organization || apolloResp.organization || {};\n\nconst domain = org.primary_domain || org.website_url?.replace(/^https?:\\/\\/(www\\.)?/, '').split('/')[0] || prev.company_domain || '';\nconst email = person.email || '';\nconst emailStatus = person.email_status || (email ? 'apollo_matched' : 'missing');\n\nreturn [\n  {\n    json: {\n      ...prev,\n      company_name: org.name || prev.company_name || '',\n      company_domain: domain,\n      verified_email: email,\n      email_status: emailStatus,\n      apollo_person_id: person.id || '',\n      enrichment_source: 'apollo_api_v1'\n    }\n  }\n];"
+      },
+      "id": "node-map-apollo",
+      "name": "Map Apollo Enrichment Output",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2360,
+        380
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "combine",
+        "combineBy": "combineAll",
+        "options": {}
+      },
+      "id": "node-merge-enriched",
+      "name": "Merge Enriched Candidates",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3,
+      "position": [
+        2580,
+        280
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Build personalized \"heard your session on X\" outbound draft payload\nconst row = $input.first().json;\nconst hasEmail = Boolean(row.verified_email && String(row.verified_email).includes('@'));\nconst hasDomain = Boolean(row.company_domain && String(row.company_domain).includes('.'));\n\nconst firstName = row.first_name || 'there';\nconst sessionTopic = row.session_title || 'your recent session';\nconst sourceLabel = row.source_name || 'the recent event';\n\nconst subjectLine = `Heard your session on ${sessionTopic} (${sourceLabel})`;\nconst bodyText = [\n  `Hi ${firstName},`,\n  '',\n  `I caught your session on \"${sessionTopic}\" featured in ${sourceLabel} and wanted to reach out directly.`,\n  `Given your perspective at ${row.company_name || row.company_domain || 'your team'}, I put together a brief note on how teams streamline post-event and outbound workflows without adding manual CRM overhead.`,\n  '',\n  'Open to a quick note or sharing a short teardown if helpful?',\n  '',\n  'Best,'\n].join('\\n');\n\nreturn [\n  {\n    json: {\n      run_id: row.run_id,\n      dry_run: Boolean(row.dry_run),\n      sandbox_mode: Boolean(row.sandbox_mode),\n      output_draft_webhook_url: row.output_draft_webhook_url,\n      slack_alert_channel: row.slack_alert_channel,\n      dedup_key: row.dedup_key,\n      full_name: row.full_name,\n      company_name: row.company_name,\n      company_domain: row.company_domain,\n      verified_email: row.verified_email,\n      email_status: row.email_status,\n      source_type: row.source_type,\n      source_name: row.source_name,\n      session_title: row.session_title,\n      ready_for_draft: hasEmail && hasDomain,\n      skip_reason: !hasDomain ? 'missing_domain' : (!hasEmail ? 'missing_verified_email' : null),\n      draft_status: Boolean(row.dry_run) ? 'dry_run_preview' : 'queued_draft',\n      outbound_draft: {\n        to: row.verified_email || '',\n        subject: subjectLine,\n        body: bodyText,\n        personalization_hook: `Heard your session on ${sessionTopic}`\n      }\n    }\n  }\n];"
+      },
+      "id": "node-build-draft",
+      "name": "Build Personalized Outbound Draft",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2800,
+        280
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": false,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-ready-draft",
+              "leftValue": "={{ $json.ready_for_draft }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            },
+            {
+              "id": "cond-not-dry-run",
+              "leftValue": "={{ $json.dry_run }}",
+              "rightValue": false,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "node-if-live-draft",
+      "name": "Live Draft Gate (Not Dry Run)",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        3020,
+        280
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $json.output_draft_webhook_url }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"run_id\": \"{{ $json.run_id }}\",\n  \"dedup_key\": \"{{ $json.dedup_key }}\",\n  \"full_name\": \"{{ $json.full_name }}\",\n  \"company_name\": \"{{ $json.company_name }}\",\n  \"company_domain\": \"{{ $json.company_domain }}\",\n  \"verified_email\": \"{{ $json.verified_email }}\",\n  \"source_type\": \"{{ $json.source_type }}\",\n  \"source_name\": \"{{ $json.source_name }}\",\n  \"session_title\": \"{{ $json.session_title }}\",\n  \"draft_status\": \"queued_draft\",\n  \"outbound_draft\": {{ JSON.stringify($json.outbound_draft) }}\n}",
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "id": "node-post-draft-queue",
+      "name": "Queue Outbound Draft via Webhook",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "onError": "continueErrorOutput",
+      "position": [
+        3260,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Aggregate run metrics for observability summary and alerting\nconst items = $input.all().map((i) => i.json);\nconst first = items[0] || {};\nconst totalProcessed = items.length;\nconst queuedCount = items.filter((i) => i.draft_status === 'queued_draft').length;\nconst dryRunCount = items.filter((i) => i.draft_status === 'dry_run_preview').length;\nconst skippedCount = items.filter((i) => !i.ready_for_draft).length;\n\nreturn [\n  {\n    json: {\n      run_id: first.run_id || `run_${Date.now()}`,\n      completed_at: new Date().toISOString(),\n      dry_run: Boolean(first.dry_run),\n      sandbox_mode: Boolean(first.sandbox_mode),\n      slack_alert_channel: first.slack_alert_channel || 'ops-outbound-alerts',\n      total_candidates_evaluated: totalProcessed,\n      queued_drafts: queuedCount,\n      dry_run_previews: dryRunCount,\n      skipped_incomplete: skippedCount,\n      sample_drafts: items.slice(0, 5).map((i) => ({\n        full_name: i.full_name,\n        company_domain: i.company_domain,\n        verified_email: i.verified_email,\n        session_title: i.session_title,\n        draft_status: i.draft_status\n      }))\n    }\n  }\n];"
+      },
+      "id": "node-run-summary",
+      "name": "Build Run Observability Summary",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3500,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "value": "={{ $json.slack_alert_channel }}",
+          "mode": "name"
+        },
+        "text": "=[Speaker Scraper Summary] Run {{ $json.run_id }} | dry_run={{ $json.dry_run }} | sandbox={{ $json.sandbox_mode }} | evaluated={{ $json.total_candidates_evaluated }} | queued={{ $json.queued_drafts }} | dry_run_previews={{ $json.dry_run_previews }} | skipped={{ $json.skipped_incomplete }}",
+        "otherOptions": {}
+      },
+      "id": "node-slack-summary",
+      "name": "Post Run Summary to Slack",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.2,
+      "credentials": {
+        "slackApi": {
+          "id": "YOUR_SLACK_CREDENTIAL_ID",
+          "name": "YOUR_SLACK_CREDENTIAL"
+        }
+      },
+      "onError": "continueErrorOutput",
+      "position": [
+        3740,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Normalize upstream HTTP or enrichment errors into structured error records\nconst errItem = $input.first()?.json || {};\nconst errObj = $input.first()?.error || {};\n\nreturn [\n  {\n    json: {\n      run_id: errItem.run_id || 'unknown_run',\n      occurred_at: new Date().toISOString(),\n      failed_node: errItem.failed_node || 'upstream_request',\n      source_url: errItem.source_url || '',\n      full_name: errItem.full_name || '',\n      error_message: errObj.message || errItem.error_message || 'Unhandled workflow error',\n      error_code: errObj.httpCode || errItem.error_code || 'ERR_WORKFLOW'\n    }\n  }\n];"
+      },
+      "id": "node-error-handler",
+      "name": "Capture & Normalize Errors",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2360,
+        560
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## Safety Gates & Execution Mode\n- `SANDBOX_MODE=true` uses synthetic enrichment fixtures (`zzz_TEST_`) and skips live Apollo API calls.\n- `DRY_RUN=true` builds personalized drafts in memory/output without posting to external draft queue webhooks.\n- Switch both to `false` only after staging verification.",
+        "height": 180,
+        "width": 320,
+        "color": 4
+      },
+      "id": "node-sticky-safety",
+      "name": "Sticky: Safety Gates",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        440,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## Extraction, Enrichment & Draft Queue\n- Parses podcast RSS `<item>` blocks and conference agenda speaker attributes.\n- Deduplicates by normalized speaker name + session title.\n- Throttles Apollo calls via `APOLLO_RATE_LIMIT_MS` and queues \"heard your session on X\" drafts.",
+        "height": 180,
+        "width": 340,
+        "color": 5
+      },
+      "id": "node-sticky-pipeline",
+      "name": "Sticky: Pipeline & Enrichment",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1860,
+        60
+      ]
+    }
+  ],
+  "connections": {
+    "Daily Speaker & RSS Trigger": {
+      "main": [
+        [
+          {
+            "node": "Normalize Config & Safety Gates",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Manual / Webhook Run Trigger": {
+      "main": [
+        [
+          {
+            "node": "Normalize Config & Safety Gates",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize Config & Safety Gates": {
+      "main": [
+        [
+          {
+            "node": "Fan Out RSS & Agenda Sources",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fan Out RSS & Agenda Sources": {
+      "main": [
+        [
+          {
+            "node": "Fetch RSS or Agenda Page",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch RSS or Agenda Page": {
+      "main": [
+        [
+          {
+            "node": "Extract Speakers & Sessions",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Capture & Normalize Errors",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract Speakers & Sessions": {
+      "main": [
+        [
+          {
+            "node": "Normalize & Deduplicate Speakers",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize & Deduplicate Speakers": {
+      "main": [
+        [
+          {
+            "node": "Sandbox Mode Check",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sandbox Mode Check": {
+      "main": [
+        [
+          {
+            "node": "Sandbox Enrichment Fixture",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Apollo Rate-Limit Throttle",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sandbox Enrichment Fixture": {
+      "main": [
+        [
+          {
+            "node": "Merge Enriched Candidates",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Apollo Rate-Limit Throttle": {
+      "main": [
+        [
+          {
+            "node": "Apollo People Match & Domain",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Apollo People Match & Domain": {
+      "main": [
+        [
+          {
+            "node": "Map Apollo Enrichment Output",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Capture & Normalize Errors",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Map Apollo Enrichment Output": {
+      "main": [
+        [
+          {
+            "node": "Merge Enriched Candidates",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Merge Enriched Candidates": {
+      "main": [
+        [
+          {
+            "node": "Build Personalized Outbound Draft",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Personalized Outbound Draft": {
+      "main": [
+        [
+          {
+            "node": "Live Draft Gate (Not Dry Run)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Live Draft Gate (Not Dry Run)": {
+      "main": [
+        [
+          {
+            "node": "Queue Outbound Draft via Webhook",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build Run Observability Summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Queue Outbound Draft via Webhook": {
+      "main": [
+        [
+          {
+            "node": "Build Run Observability Summary",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Capture & Normalize Errors",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Run Observability Summary": {
+      "main": [
+        [
+          {
+            "node": "Post Run Summary to Slack",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "saveExecutionProgress": true,
+    "callerPolicy": "workflowsFromSameOwner"
+  },
+  "pinData": {},
+  "versionId": "1.0.0",
+  "meta": {
+    "templateCredsSetupCompleted": false,
+    "instanceId": "YOUR_N8N_INSTANCE_ID"
+  }
+}

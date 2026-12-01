@@ -1,0 +1,27 @@
+# Environment files
+.env
+.env.*
+!.env.example
+
+# Credentials, secrets, and local state
+*.pem
+*.key
+*.p12
+*.pfx
+*credentials*.json
+*secrets*.json
+state/
+tmp/
+
+# Test and execution outputs
+test-results/
+coverage/
+*.log
+
+# OS and editor artifacts
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo

@@ -32,6 +32,8 @@ Manual speaker harvesting from event schedules and podcast feeds is slow, prone 
 
 ## Architecture & Node Breakdown
 
+![Workflow Overview](./assets/workflow-overview.png)
+
 ### ASCII Flow Diagram
 
 ```text
